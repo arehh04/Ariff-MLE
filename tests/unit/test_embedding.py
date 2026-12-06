@@ -3,7 +3,14 @@ import math
 import pytest
 
 from mle.config import Settings
-from mle.embedding import DIM, EmbedderUnavailable, FastEmbedEmbedder, HashingEmbedder, make_embedder
+from mle.embedding import (
+    DIM,
+    EmbedderUnavailable,
+    FastEmbedEmbedder,
+    HashingEmbedder,
+    UnembeddableText,
+    make_embedder,
+)
 
 
 def cosine(a: list[float], b: list[float]) -> float:
@@ -83,3 +90,32 @@ def test_model_failure_is_unavailable_but_a_wrong_dimension_is_a_plain_error():
     with pytest.raises(RuntimeError) as caught:
         embedder.embed(["x"])
     assert not isinstance(caught.value, EmbedderUnavailable)
+
+
+def _stub_fastembed(vectors):
+    """A FastEmbedEmbedder whose model returns the given numpy vectors, without loading the real model."""
+
+    class Stub:
+        def embed(self, texts):
+            return [vectors[i] for i in range(len(texts))]
+
+    embedder = FastEmbedEmbedder.__new__(FastEmbedEmbedder)
+    embedder.name = "stub"
+    embedder._model = Stub()
+    return embedder
+
+
+def test_fastembed_vectors_are_normalised_to_unit_length():
+    """The real model returns norms around 5; the embedder must hand out unit vectors, as the module promises."""
+    import numpy as np
+
+    (vec,) = _stub_fastembed([np.array([3.0, 4.0] + [0.0] * 382)]).embed(["x"])
+    assert vec[:2] == pytest.approx([0.6, 0.8]) and math.isclose(math.sqrt(sum(v * v for v in vec)), 1.0)
+
+
+def test_fastembed_zero_vector_is_unembeddable_not_a_crash():
+    """A zero vector has no direction: cosine distance to it is undefined, so that one text is rejected."""
+    import numpy as np
+
+    with pytest.raises(UnembeddableText):
+        _stub_fastembed([np.zeros(384)]).embed(["x"])

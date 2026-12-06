@@ -46,13 +46,11 @@ def run(regs: list[str], host: str, port: int, workers: int) -> tuple[list[float
 def explain(reg: str) -> str:
     with db.connect() as conn:
         company = repository.get_company(conn, reg)
-        params = {
-            "q": company["embedding"], "model": company["embedding_model"], "reg": reg, "own_state": company["state"],
-            "include_struck_off": True,
-            "state": None, "industry": None, "limit": 10, "pool": 100,
-        }  # fmt: skip
+        params = repository.similarity_params(
+            company, 10, None, None, True, repository.DEFAULT_MAX_PER_DESCRIPTION
+        )
         with conn.transaction():
-            conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(repository._EF_SEARCH),))
+            repository.configure_similarity_scan(conn)
             rows = conn.execute("EXPLAIN (ANALYZE, BUFFERS) " + repository._SIMILAR, params).fetchall()
     return "\n".join(r[0] for r in rows)
 

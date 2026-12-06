@@ -323,29 +323,69 @@ FROM companies WHERE registration_number = %s
 """
 
 # The query vector arrives as a PARAMETER (fetched first by get_company), so the planner sees a constant and can use
-# the HNSW index. Extra ORDER BY keys would stop it using the index, so the inner query orders by distance ONLY and
-# takes the `pool` nearest rows; the outer query then breaks ties (the feed has many identical descriptions):
-# same state first, then registration number. Safe while `pool` exceeds the biggest tie group (59 companies share one description in the feed).
+# the HNSW index. Extra ORDER BY keys would stop it using the index, so the innermost query orders by distance ONLY
+# and takes the `pool` nearest rows. The middle query numbers the companies inside each group of IDENTICAL embedded
+# text (the feed has ~172 distinct texts for 2,000 companies, up to 59 sharing one), so the outer query can keep at
+# most `max_per_text` of each: otherwise the panel is ten copies of one description. Ties (same distance) break the
+# same way everywhere: same state as the query company first, then registration number.
 _SIMILAR = """
 SELECT registration_number, company_name, nature_of_business, state, industry, status, source_updated_at,
        updated_at_missing, 1 - distance AS score
 FROM (
-    SELECT registration_number, company_name, nature_of_business, state, industry, status, source_updated_at,
-           updated_at_missing, embedding <=> %(q)s AS distance
-    FROM companies
-    WHERE embedding IS NOT NULL
-      AND embedding_model = %(model)s  -- vectors from different models are not comparable
-      AND registration_number <> %(reg)s
-      AND (%(include_struck_off)s OR status = 'active')
-      AND (%(state)s::text IS NULL OR state = %(state)s)
-      AND (%(industry)s::text IS NULL OR lower(industry) = lower(%(industry)s))
-    ORDER BY embedding <=> %(q)s
-    LIMIT %(pool)s
-) nearest
+    SELECT *, row_number() OVER (
+                  PARTITION BY text_group
+                  ORDER BY distance, coalesce(state = %(own_state)s, false) DESC, registration_number
+              ) AS nth_of_text
+    FROM (
+        SELECT registration_number, company_name, nature_of_business, state, industry, status, source_updated_at,
+               updated_at_missing, coalesce(embedding_text_hash, registration_number) AS text_group,
+               embedding <=> %(q)s AS distance
+        FROM companies
+        WHERE embedding IS NOT NULL
+          AND embedding_model = %(model)s  -- vectors from different models are not comparable
+          AND registration_number <> %(reg)s
+          AND (%(include_struck_off)s OR status = 'active')
+          AND (%(state)s::text IS NULL OR state = %(state)s)
+          AND (%(industry)s::text IS NULL OR lower(industry) = lower(%(industry)s))
+        ORDER BY embedding <=> %(q)s
+        LIMIT %(pool)s
+    ) nearest
+) grouped
+WHERE nth_of_text <= %(max_per_text)s
 ORDER BY distance, coalesce(state = %(own_state)s, false) DESC, registration_number
 LIMIT %(limit)s
 """
-_EF_SEARCH = 200  # pgvector returns at most this many rows per index scan, so a bigger pool would not help
+_EF_SEARCH = 200  # size of the HNSW candidate list per scan step
+# Nearest rows to read before capping. Measured on the feed (exact search, 2 per text): filling limit=10 needs up to
+# 153 candidates, limit=50 up to 488. 20x the limit, between 400 and 1,000, covers both with room to spare.
+_MIN_POOL, _MAX_POOL = 400, 1000
+DEFAULT_MAX_PER_DESCRIPTION = 2  # companies per identical description in one panel (decided by the human)
+
+
+def configure_similarity_scan(conn: psycopg.Connection) -> None:
+    """Session settings for the similarity query. Call inside a transaction: `true` = this transaction only.
+
+    pgvector stops one HNSW scan after `ef_search` rows, which is fewer than the pool. An iterative scan (pgvector 0.8+)
+    keeps walking the graph until the pool is filled; `strict_order` keeps the rows exactly in distance order.
+    """
+    conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(_EF_SEARCH),))
+    conn.execute("SELECT set_config('hnsw.iterative_scan', 'strict_order', true)")
+
+
+def similarity_params(
+    company: dict,
+    limit: int,
+    state: str | None,
+    industry: str | None,
+    include_struck_off: bool,
+    max_per_description: int,
+) -> dict:
+    return {
+        "q": company["embedding"], "model": company["embedding_model"], "reg": company["registration_number"],
+        "own_state": company["state"],
+        "include_struck_off": include_struck_off, "state": state, "industry": industry, "limit": limit,
+        "max_per_text": max_per_description, "pool": min(_MAX_POOL, max(_MIN_POOL, 20 * limit)),
+    }  # fmt: skip
 
 
 def _dicts(cur: psycopg.Cursor) -> list[dict]:
@@ -365,17 +405,11 @@ def similar(
     state: str | None,
     industry: str | None,
     include_struck_off: bool,
+    max_per_description: int = DEFAULT_MAX_PER_DESCRIPTION,
 ) -> list[dict]:
-    """Top `limit` companies closest to `company` by cosine distance. `company` comes from get_company()."""
+    """Top `limit` companies closest to `company` by cosine distance, at most `max_per_description` companies per
+    identical embedded text. `company` comes from get_company()."""
+    params = similarity_params(company, limit, state, industry, include_struck_off, max_per_description)
     with conn.transaction():
-        # Filters are applied after the index scan, so look at more candidates than the default 40 to still fill `limit`.
-        conn.execute(
-            "SELECT set_config('hnsw.ef_search', %s, true)", (str(_EF_SEARCH),)
-        )  # true = this transaction only
-        params = {
-            "q": company["embedding"], "model": company["embedding_model"], "reg": company["registration_number"],
-            "own_state": company["state"],
-            "include_struck_off": include_struck_off, "state": state, "industry": industry, "limit": limit,
-            "pool": min(_EF_SEARCH, max(100, 4 * limit)),
-        }  # fmt: skip
+        configure_similarity_scan(conn)
         return _dicts(conn.execute(_SIMILAR, params))

@@ -72,12 +72,19 @@ class FastEmbedEmbedder:
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         try:
-            vectors = [v.tolist() for v in self._model.embed(texts)]
+            raw = list(self._model.embed(texts))
         except Exception as exc:  # the ONNX runtime can raise many types; all mean "the model is not working"
             raise EmbedderUnavailable(f"{self.name} failed: {exc}") from exc
-        for v in vectors:
+        vectors = []
+        for text, v in zip(texts, raw, strict=True):
             if len(v) != DIM:
                 raise RuntimeError(f"{self.name} outputs {len(v)} dimensions, the schema needs {DIM}")
+            norm = math.sqrt(float(v @ v))  # v is the model's numpy array: no direct numpy import needed
+            if norm == 0.0:  # no direction: cosine distance to it is undefined
+                raise UnembeddableText(f"{self.name} returned a zero vector for {text[:60]!r}")
+            vectors.append(
+                (v / norm).tolist()
+            )  # the model's norms are ~5; unit length keeps cosine == dot product
         return vectors
 
 

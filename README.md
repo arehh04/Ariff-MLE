@@ -38,6 +38,7 @@ Example requests (the default role is `portal`; `analyst` also sees struck-off c
 ```bash
 curl -s "localhost:8000/v1/companies/SYN-000101/similar?limit=5"
 curl -s -H "X-Role: analyst" "localhost:8000/v1/companies/SYN-000101/similar?limit=5&state=Perak"
+curl -s "localhost:8000/v1/companies/SYN-000101/similar?maxPerDescription=1"   # default 2 companies per identical description
 curl -s localhost:8000/v1/companies/SYN-000101        # card header: fields plus source and embeddingStatus
 curl -si localhost:8000/v1/companies/NOPE/similar     # 404 application/problem+json (RFC 7807)
 curl -s localhost:8000/healthz; curl -s localhost:8000/readyz
