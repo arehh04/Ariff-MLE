@@ -56,6 +56,7 @@ class CompanyDetail(CompanyCard):
 class Meta(_Camel):
     limit: int
     returned: int
+    max_per_description: int
     model: str | None
     reason: str | None
 
@@ -95,9 +96,8 @@ def _registration(registration_number: Annotated[str, Path(alias="registrationNu
     return reg
 
 
-def _load_visible(request: Request, reg: str, role: Role) -> dict:
-    with request.app.state.pool.connection() as conn:
-        company = repository.get_company(conn, reg)
+def _load_visible(conn: psycopg.Connection, reg: str, role: Role) -> dict:
+    company = repository.get_company(conn, reg)
     if company is None or (company["status"] == "struck_off" and role != "analyst"):
         raise CompanyNotFound(reg)
     return company
@@ -131,23 +131,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit: Annotated[int, Query(ge=1, le=50)] = 10,
         state: str | None = None,
         industry: str | None = None,
+        max_per_description: Annotated[int, Query(alias="maxPerDescription", ge=1, le=50)] = (
+            repository.DEFAULT_MAX_PER_DESCRIPTION
+        ),
     ) -> dict:
-        company = _load_visible(request, registration_number, role)
-        results: list[dict] = []
-        if company["embedding"] is not None:
-            with request.app.state.pool.connection() as conn:
+        with request.app.state.pool.connection() as conn:  # one connection for the lookup and the search
+            company = _load_visible(conn, registration_number, role)
+            results: list[dict] = []
+            if company["embedding"] is not None:
                 results = repository.similar(conn, company, limit, normalize_state(state), (industry or "").strip() or None,
-                                             include_struck_off=role == "analyst")  # fmt: skip
+                                             include_struck_off=role == "analyst",
+                                             max_per_description=max_per_description)  # fmt: skip
         return {
             "company": _card(company),
             "results": [_card(r) | {"score": round(r["score"], 6)} for r in results],
-            "meta": {"limit": limit, "returned": len(results), "model": company["embedding_model"],
+            "meta": {"limit": limit, "returned": len(results), "max_per_description": max_per_description,
+                     "model": company["embedding_model"],
                      "reason": None if company["embedding"] is not None else "no_description"},
         }  # fmt: skip
 
     @app.get("/v1/companies/{registrationNumber}", response_model=CompanyDetail)
     def detail(request: Request, registration_number: Registration, role: RoleHeader = "portal") -> dict:
-        company = _load_visible(request, registration_number, role)
+        with request.app.state.pool.connection() as conn:
+            company = _load_visible(conn, registration_number, role)
         return _card(company) | {"source": company["source"], "embedding_status": company["embedding_status"]}
 
     @app.get("/", include_in_schema=False)

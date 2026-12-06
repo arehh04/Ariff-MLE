@@ -70,13 +70,16 @@ def test_shape_and_ordering(client):
         "registrationNumber": "SYN-000101", "companyName": "Query Clinic", "natureOfBusiness": "clinic",
         "state": "Perak", "industry": "Healthcare", "status": "active", "updatedAt": "2026-08-14T09:00:00+08:00",
     }  # fmt: skip
-    assert regs(r) == ["SYN-000105", "SYN-000107", "SYN-000106", "SYN-000102", "SYN-000103", "SYN-000104"]
+    # three companies share 101's exact description; by default at most 2 of them are shown (106 is capped out)
+    assert regs(r) == ["SYN-000105", "SYN-000107", "SYN-000102", "SYN-000103", "SYN-000104"]
     scores = [x["score"] for x in body["results"]]
     assert scores == sorted(scores, reverse=True)
-    assert scores[0] == pytest.approx(1.0) and scores[3] == pytest.approx(
+    assert scores[0] == pytest.approx(1.0) and scores[2] == pytest.approx(
         math.cos(math.radians(10)), abs=1e-5
     )
-    assert body["meta"] == {"limit": 10, "returned": 6, "model": "angle-test", "reason": None}
+    assert body["meta"] == {
+        "limit": 10, "returned": 5, "maxPerDescription": 2, "model": "angle-test", "reason": None,
+    }  # fmt: skip
     assert set(body["results"][0]) == {
         "registrationNumber", "companyName", "natureOfBusiness", "state", "industry", "status", "score", "updatedAt",
     }  # fmt: skip
@@ -88,7 +91,49 @@ def test_self_is_excluded(client):
 
 def test_identical_descriptions_prefer_the_same_state_then_registration_number(client):
     # 105, 106, 107 all score 1.0 against 101 (Perak): Perak twins first (by reg number), then the Selangor one
-    assert regs(similar(client))[:3] == ["SYN-000105", "SYN-000107", "SYN-000106"]
+    assert regs(similar(client, maxPerDescription=3))[:3] == ["SYN-000105", "SYN-000107", "SYN-000106"]
+
+
+def test_identical_descriptions_are_capped_at_two_by_default(client):
+    """The panel must not be filled with copies of one description: the default keeps the 2 best-ranked twins."""
+    body = similar(client).json()
+    texts = [x["natureOfBusiness"] for x in body["results"]]
+    assert texts.count("clinic") == 2 and "SYN-000106" not in regs(similar(client))
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected"),
+    [
+        (1, ["SYN-000105", "SYN-000102", "SYN-000103", "SYN-000104"]),
+        (2, ["SYN-000105", "SYN-000107", "SYN-000102", "SYN-000103", "SYN-000104"]),
+        (3, ["SYN-000105", "SYN-000107", "SYN-000106", "SYN-000102", "SYN-000103", "SYN-000104"]),
+        (50, ["SYN-000105", "SYN-000107", "SYN-000106", "SYN-000102", "SYN-000103", "SYN-000104"]),
+    ],
+)
+def test_max_per_description_sets_the_cap(client, cap, expected):
+    r = similar(client, maxPerDescription=cap)
+    assert regs(r) == expected and r.json()["meta"]["maxPerDescription"] == cap
+
+
+@pytest.mark.parametrize("cap", ["0", "-1", "51", "1.5", "abc", ""])
+def test_invalid_max_per_description_is_422_problem_json(client, cap):
+    r = client.get("/v1/companies/SYN-000101/similar", params={"maxPerDescription": cap})
+    assert r.status_code == 422 and r.headers["content-type"].startswith("application/problem+json")
+    assert r.json()["errors"][0]["field"] == "maxPerDescription"
+
+
+@pytest.mark.parametrize("path", ["/v1/companies/SYN-000101/similar", "/v1/companies/SYN-000101"])
+def test_each_request_takes_one_pool_connection(client, monkeypatch, path):
+    pool = client.app.state.pool
+    real, taken = pool.connection, []
+
+    def counting(*args, **kwargs):
+        taken.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pool, "connection", counting)
+    assert client.get(path).status_code == 200
+    assert len(taken) == 1
 
 
 def test_struck_off_hidden_for_portal_and_visible_for_analyst(client):
@@ -213,7 +258,13 @@ def test_unexpected_error_is_500_problem_without_internals(client, monkeypatch):
 # ---- matrices: the same property over many inputs --------------------------------------------------------------
 
 EMBEDDED = ["SYN-000101", "SYN-000102", "SYN-000103", "SYN-000104", "SYN-000105", "SYN-000106", "SYN-000107"]
-PORTAL_FROM_101 = ["SYN-000105", "SYN-000107", "SYN-000106", "SYN-000102", "SYN-000103", "SYN-000104"]
+PORTAL_FROM_101 = [
+    "SYN-000105",
+    "SYN-000107",
+    "SYN-000102",
+    "SYN-000103",
+    "SYN-000104",
+]  # default cap: 2 per text
 
 
 @pytest.mark.parametrize("role", ["portal", "analyst"])
@@ -231,7 +282,7 @@ def test_self_never_appears_and_scores_never_increase(client, reg, role):
 def test_limit_truncates_the_same_ranking(client, limit):
     r = similar(client, limit=limit)
     assert regs(r) == PORTAL_FROM_101[:limit]
-    assert r.json()["meta"]["limit"] == limit and r.json()["meta"]["returned"] == min(limit, 6)
+    assert r.json()["meta"]["limit"] == limit and r.json()["meta"]["returned"] == min(limit, 5)
 
 
 @pytest.mark.parametrize(
@@ -381,3 +432,59 @@ def test_the_demo_page_is_served_at_the_root(client):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert "/v1/companies/" in response.text  # the page really calls the API
+
+
+# ---- a description shared by more companies than one index scan returns -------------------------------------------
+
+
+class DeepGroupEmbedder:
+    """ "twin" at 0 degrees, "other-k" at k degrees: every twin is closer than any other text."""
+
+    name = "deep-group-test"
+    dim = 384
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        angles = [0.0 if t == "twin" else float(t.removeprefix("other-")) for t in texts]
+        return [[math.cos(math.radians(a)), math.sin(math.radians(a))] + [0.0] * 382 for a in angles]
+
+
+def test_a_description_shared_by_hundreds_of_companies_still_fills_the_panel(conn):
+    """250 companies share one text, more than `hnsw.ef_search` (200). The capped panel must still reach the 8
+    nearest OTHER texts behind them, so the index scan has to keep going past the first 200 candidates."""
+    events = [make_event(f"SYN-{i:06d}", TS, natureOfBusiness="twin") for i in range(1, 251)]
+    events += [make_event(f"SYN-{900 + k:06d}", TS, natureOfBusiness=f"other-{k}") for k in range(1, 13)]
+    process_batch(conn, DeepGroupEmbedder(), events)
+    company = repository.get_company(conn, "SYN-000001")
+    conn.execute(
+        "SET enable_seqscan = off"
+    )  # 262 rows: the planner would read the table exactly, not use the index
+    params = repository.similarity_params(company, 10, None, None, False, 2)
+    with conn.transaction():
+        repository.configure_similarity_scan(conn)
+        plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + repository._SIMILAR, params))
+    assert "companies_embedding_hnsw" in plan  # this test is about the index scan, so make sure it is one
+    rows = repository.similar(conn, company, 10, None, None, include_struck_off=False, max_per_description=2)
+    assert [r["registration_number"] for r in rows] == ["SYN-000002", "SYN-000003"] + [
+        f"SYN-{900 + k:06d}" for k in range(1, 9)
+    ]
+
+
+def test_hiding_struck_off_companies_still_fills_the_panel_beyond_the_first_index_scan(conn):
+    """Filters run after the HNSW scan. The 300 nearest companies are struck off (hidden from `portal`) and fill the
+    first scan (ef_search = 200), so the 3 active ones are only reached if the scan keeps going (iterative scan).
+    `status` has no B-tree index, so the planner has to use the HNSW index here, as in production."""
+    later = "2026-09-01T00:00:00+08:00"
+    events = [make_event("SYN-000001", TS, natureOfBusiness="other-0")]
+    events += [make_event(f"SYN-{i:06d}", TS, natureOfBusiness=f"other-{i * 0.25}") for i in range(2, 302)]
+    events += [make_event(f"SYN-{i:06d}", later, kind="company-struck-off") for i in range(2, 302)]
+    events += [make_event(f"SYN-{900 + k:06d}", TS, natureOfBusiness=f"other-{80 + k}") for k in (1, 2, 3)]
+    process_batch(conn, DeepGroupEmbedder(), events)
+    company = repository.get_company(conn, "SYN-000001")
+    conn.execute("SET enable_seqscan = off")  # small table: force the index path this test is about
+    params = repository.similarity_params(company, 10, None, None, False, 2)
+    with conn.transaction():
+        repository.configure_similarity_scan(conn)
+        plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + repository._SIMILAR, params))
+    assert "companies_embedding_hnsw" in plan
+    rows = repository.similar(conn, company, 10, None, None, include_struck_off=False, max_per_description=2)
+    assert [r["registration_number"] for r in rows] == ["SYN-000901", "SYN-000902", "SYN-000903"]

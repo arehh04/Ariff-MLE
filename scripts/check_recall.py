@@ -1,7 +1,7 @@
 """Does the HNSW index return the same top 10 as an exact search? Run against the dev database (data loaded).
 
 For every company with an embedding, run the service's real similarity query twice: once as the API does (HNSW index,
-pool 100) and once exact (index scans disabled, no pool limit), and compare the top-10 lists (as sets and in order).
+its pool and the default per-description cap) and once exact (index scans disabled, no pool limit), and compare the top-10 lists (as sets and in order).
 
 Run: uv run python -m scripts.check_recall
 Not checked: other limits or filters, other data sizes, queries for companies that were changed after loading.
@@ -13,15 +13,14 @@ from mle import db, repository
 
 
 def top10(conn, company: dict, exact: bool) -> list[str]:
+    params = repository.similarity_params(
+        company, 10, None, None, True, repository.DEFAULT_MAX_PER_DESCRIPTION
+    )
     with conn.transaction():
-        conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(repository._EF_SEARCH),))
+        repository.configure_similarity_scan(conn)
         if exact:
             conn.execute("SET LOCAL enable_indexscan = off")
-        params = {
-            "q": company["embedding"], "model": company["embedding_model"], "reg": company["registration_number"],
-            "own_state": company["state"], "include_struck_off": True, "state": None, "industry": None,
-            "limit": 10, "pool": 10**6 if exact else 100,
-        }  # fmt: skip
+            params["pool"] = 10**6
         return [
             r["registration_number"] for r in repository._dicts(conn.execute(repository._SIMILAR, params))
         ]
